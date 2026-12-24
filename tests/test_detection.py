@@ -260,3 +260,84 @@ def test_ssh_detection_does_not_collapse_distinct_pids_or_repeated_wrong_passwor
     assert alerts[0].attempts_in_window == 4
 
 
+def test_ssh_paired_same_second_and_window_boundary(db: Database) -> None:
+    records = [
+        # Reverse insertion order at the exact same second -> still collapses to 1 attempt.
+        SshEventRecord(
+            timestamp="2026-03-14T10:00:00",
+            hostname="web-01",
+            process_name="sshd",
+            source_ip="198.51.100.123",
+            username="oracle",
+            event_type="failed_password",
+            failure_reason="invalid user and wrong password",
+            raw_log="Mar 14 10:00:00 web-01 sshd[6001]: Failed password for invalid user oracle from 198.51.100.123 port 40001 ssh2",
+        ),
+        SshEventRecord(
+            timestamp="2026-03-14T10:00:00",
+            hostname="web-01",
+            process_name="sshd",
+            source_ip="198.51.100.123",
+            username="oracle",
+            event_type="invalid_user",
+            failure_reason="invalid user",
+            raw_log="Mar 14 10:00:00 web-01 sshd[6001]: Invalid user oracle from 198.51.100.123 port 40001",
+        ),
+        # 6 seconds apart (> 5s pair window) -> NOT collapsed (2 attempts).
+        SshEventRecord(
+            timestamp="2026-03-14T10:01:00",
+            hostname="web-01",
+            process_name="sshd",
+            source_ip="198.51.100.123",
+            username="postgres",
+            event_type="invalid_user",
+            failure_reason="invalid user",
+            raw_log="Mar 14 10:01:00 web-01 sshd[6002]: Invalid user postgres from 198.51.100.123 port 40002",
+        ),
+        SshEventRecord(
+            timestamp="2026-03-14T10:01:06",
+            hostname="web-01",
+            process_name="sshd",
+            source_ip="198.51.100.123",
+            username="postgres",
+            event_type="failed_password",
+            failure_reason="invalid user and wrong password",
+            raw_log="Mar 14 10:01:06 web-01 sshd[6002]: Failed password for invalid user postgres from 198.51.100.123 port 40002 ssh2",
+        ),
+        # Different hostnames -> NOT collapsed (2 attempts).
+        SshEventRecord(
+            timestamp="2026-03-14T10:02:00",
+            hostname="web-01",
+            process_name="sshd",
+            source_ip="198.51.100.123",
+            username="mysql",
+            event_type="invalid_user",
+            failure_reason="invalid user",
+            raw_log="Mar 14 10:02:00 web-01 sshd[6003]: Invalid user mysql from 198.51.100.123 port 40003",
+        ),
+        SshEventRecord(
+            timestamp="2026-03-14T10:02:01",
+            hostname="web-02",
+            process_name="sshd",
+            source_ip="198.51.100.123",
+            username="mysql",
+            event_type="failed_password",
+            failure_reason="invalid user and wrong password",
+            raw_log="Mar 14 10:02:01 web-02 sshd[6003]: Failed password for invalid user mysql from 198.51.100.123 port 40003 ssh2",
+        ),
+    ]
+    db.insert_ssh_events(records)
+    # 1 (collapsed pair) + 2 (6s gap) + 2 (different hosts) = 5 logical attempts.
+    alerts = detect_repeated_failed_ssh(db, failed_threshold=5, window_minutes=10)
+    assert len(alerts) == 1
+    assert alerts[0].attempts_in_window == 5
+
+
+def test_double_encoded_traversal_and_quoted_sqli() -> None:
+    assert "path_traversal" in classify_request_path("GET", "/files?name=%252e%252e%252fetc/passwd")
+    assert "sql_injection" in classify_request_path("GET", "/login?user=admin' OR '1'='1")
+    assert "sql_injection" in classify_request_path("GET", '/login?user=admin" OR "1"="1')
+    assert classify_request_path("GET", "/blog/hello--world") == []
+
+
+

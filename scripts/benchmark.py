@@ -1,4 +1,9 @@
-"""Reproducible performance benchmark for LogWatch (10K, 50K, 100K entries)."""
+"""Reproducible performance benchmark for the production ingest_file() pipeline.
+
+Measures file hashing, parsing, SQLite batch insertion, and total end-to-end
+time across 10,000, 50,000, and 100,000 synthetic log entries by wrapping the
+real functions called inside ``logwatch.ingestion.ingest_file()``.
+"""
 
 from __future__ import annotations
 
@@ -8,13 +13,9 @@ import time
 import tracemalloc
 from pathlib import Path
 
+import logwatch.ingestion as ingestion_mod
 from logwatch.database import Database
-from logwatch.parser import (
-    LogParseError,
-    parse_nginx_access_line,
-    parse_nginx_error_line,
-    parse_ssh_line,
-)
+from logwatch.ingestion import ingest_file
 from logwatch.sample_data import generate_sample_logs
 
 SCALES: list[tuple[str, int, int, int]] = [
@@ -38,113 +39,111 @@ def _benchmark_scale(
         )
         db_path = tmp / "bench.db"
 
-        tracemalloc.start()
-        t_total_start = time.perf_counter()
-        parse_seconds = 0.0
-        insert_seconds = 0.0
+        timings = {"hash": 0.0, "parse": 0.0, "insert": 0.0}
         parsed_ok = 0
         rejected = 0
 
-        with Database(db_path) as db:
-            db.init_schema()
+        # Wrap the actual functions called by ingest_file() so we benchmark
+        # the real production pipeline without duplicating its logic.
+        orig_hash = ingestion_mod.compute_file_hash
+        orig_ssh = ingestion_mod.parse_ssh_line
+        orig_access = ingestion_mod.parse_nginx_access_line
+        orig_error = ingestion_mod.parse_nginx_error_line
 
-            for log_type, file_path, parser_fn in (
-                ("ssh", paths["auth"], lambda line: parse_ssh_line(line, default_year=2026)),
-                ("nginx-access", paths["access"], parse_nginx_access_line),
-                ("nginx-error", paths["error"], parse_nginx_error_line),
-            ):
-                run_id = db.create_ingestion_run(
-                    file_path=str(file_path),
-                    file_name=file_path.name,
-                    file_hash=f"bench-{label}-{log_type}",
-                    file_size=file_path.stat().st_size,
-                    log_type=log_type,
-                )
-                batch: list[tuple[int, object]] = []
-                errors: list[tuple[str, int, str, str]] = []
-                read_delta = 0
-                skip_delta = 0
-                last_line = 0
+        def timed_hash(file_path: Path, *args, **kwargs) -> str:
+            t0 = time.perf_counter()
+            try:
+                return orig_hash(file_path, *args, **kwargs)
+            finally:
+                timings["hash"] += time.perf_counter() - t0
 
-                def flush() -> None:
-                    nonlocal insert_seconds, read_delta, skip_delta
-                    if not (batch or errors or read_delta or skip_delta):
-                        return
-                    t_ins = time.perf_counter()
-                    db.commit_ingestion_batch(
-                        run_id=run_id,
-                        log_type=log_type,
-                        records=batch,
-                        parse_errors=errors,
-                        last_line_number=last_line,
-                        lines_read_delta=read_delta,
-                        skipped_delta=skip_delta,
+        def _wrap_parser(fn):
+            def wrapper(*args, **kwargs):
+                t0 = time.perf_counter()
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    timings["parse"] += time.perf_counter() - t0
+
+            return wrapper
+
+        ingestion_mod.compute_file_hash = timed_hash
+        ingestion_mod.parse_ssh_line = _wrap_parser(orig_ssh)
+        ingestion_mod.parse_nginx_access_line = _wrap_parser(orig_access)
+        ingestion_mod.parse_nginx_error_line = _wrap_parser(orig_error)
+
+        try:
+            tracemalloc.start()
+            t_total_start = time.perf_counter()
+
+            with Database(db_path) as db:
+                db.init_schema()
+                orig_commit = db.commit_ingestion_batch
+
+                def timed_commit(**kwargs):
+                    t0 = time.perf_counter()
+                    try:
+                        return orig_commit(**kwargs)
+                    finally:
+                        timings["insert"] += time.perf_counter() - t0
+
+                db.commit_ingestion_batch = timed_commit  # type: ignore[method-assign]
+
+                for log_type, file_path in (
+                    ("ssh", paths["auth"]),
+                    ("nginx-access", paths["access"]),
+                    ("nginx-error", paths["error"]),
+                ):
+                    summary = ingest_file(
+                        db, file_path, log_type=log_type, default_year=2026, batch_size=2000
                     )
-                    insert_seconds += time.perf_counter() - t_ins
-                    batch.clear()
-                    errors.clear()
-                    read_delta = 0
-                    skip_delta = 0
+                    parsed_ok += summary.inserted
+                    rejected += summary.parse_errors
 
-                with file_path.open("r", encoding="utf-8", errors="replace") as handle:
-                    for line_no, line in enumerate(handle, start=1):
-                        last_line = line_no
-                        stripped = line.strip()
-                        if not stripped or stripped.startswith("#"):
-                            skip_delta += 1
-                            continue
-                        read_delta += 1
-                        t_p = time.perf_counter()
-                        try:
-                            rec = parser_fn(line)
-                            batch.append((line_no, rec))
-                            parsed_ok += 1
-                        except LogParseError as exc:
-                            errors.append((file_path.name, line_no, line.rstrip("\r\n"), str(exc)))
-                            rejected += 1
-                        parse_seconds += time.perf_counter() - t_p
-                        if len(batch) + len(errors) >= 2000:
-                            flush()
+                plans = {
+                    "ssh_by_ip": db.explain_query_plan(
+                        "SELECT * FROM ssh_events WHERE source_ip = ?", ("198.51.100.200",)
+                    ),
+                    "ssh_by_event_type": db.explain_query_plan(
+                        "SELECT * FROM ssh_events WHERE event_type = ?", ("failed_password",)
+                    ),
+                    "nginx_by_status": db.explain_query_plan(
+                        "SELECT * FROM nginx_access WHERE status_code = ?", (404,)
+                    ),
+                    "ingestion_run_lookup": db.explain_query_plan(
+                        "SELECT * FROM ingestion_runs WHERE file_hash = ? AND log_type = ?",
+                        ("bench", "ssh"),
+                    ),
+                }
 
-                flush()
-                db.complete_ingestion_run(run_id)
+            total_seconds = time.perf_counter() - t_total_start
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+        finally:
+            ingestion_mod.compute_file_hash = orig_hash
+            ingestion_mod.parse_ssh_line = orig_ssh
+            ingestion_mod.parse_nginx_access_line = orig_access
+            ingestion_mod.parse_nginx_error_line = orig_error
 
-            plans = {
-                "ssh_by_ip": db.explain_query_plan(
-                    "SELECT * FROM ssh_events WHERE source_ip = ?", ("198.51.100.200",)
-                ),
-                "ssh_by_event_type": db.explain_query_plan(
-                    "SELECT * FROM ssh_events WHERE event_type = ?", ("failed_password",)
-                ),
-                "nginx_by_status": db.explain_query_plan(
-                    "SELECT * FROM nginx_access WHERE status_code = ?", (404,)
-                ),
-                "ingestion_run_lookup": db.explain_query_plan(
-                    "SELECT * FROM ingestion_runs WHERE file_hash = ? AND log_type = ?",
-                    ("bench", "ssh"),
-                ),
-            }
-
-        total_seconds = time.perf_counter() - t_total_start
-        _, peak_bytes = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-
+        total_records = parsed_ok + rejected
         return {
             "label": label,
-            "total_records": ssh_count + access_count + error_count,
+            "total_records": total_records,
             "parsed_ok": parsed_ok,
             "rejected": rejected,
-            "parse_seconds": parse_seconds,
-            "insert_seconds": insert_seconds,
+            "hash_seconds": timings["hash"],
+            "parse_seconds": timings["parse"],
+            "insert_seconds": timings["insert"],
             "total_seconds": total_seconds,
             "peak_mb": peak_bytes / (1024 * 1024),
-            "throughput": (parsed_ok + rejected) / total_seconds if total_seconds > 0 else 0.0,
+            "throughput": total_records / total_seconds if total_seconds > 0 else 0.0,
             "plans": plans,
         }
 
 
 def main() -> None:
     print(f"Python: {platform.python_version()} | Platform: {platform.platform()}")
+    print("Pipeline: production logwatch.ingestion.ingest_file() (batch_size=2000)")
     print()
     results = []
     for label, s_cnt, a_cnt, e_cnt in SCALES:
@@ -152,9 +151,9 @@ def main() -> None:
         results.append(res)
         print(
             f"[{res['label']}] parsed={res['parsed_ok']} rejected={res['rejected']} "
-            f"parse={res['parse_seconds']:.3f}s insert={res['insert_seconds']:.3f}s "
-            f"total={res['total_seconds']:.3f}s throughput={res['throughput']:.0f} rec/s "
-            f"peak_mem={res['peak_mb']:.2f} MiB"
+            f"hash={res['hash_seconds']:.3f}s parse={res['parse_seconds']:.3f}s "
+            f"insert={res['insert_seconds']:.3f}s total={res['total_seconds']:.3f}s "
+            f"throughput={res['throughput']:.0f} rec/s peak_mem={res['peak_mb']:.2f} MiB"
         )
     print("\nEXPLAIN QUERY PLAN (from 100,000-record database):")
     for name, details in results[-1]["plans"].items():

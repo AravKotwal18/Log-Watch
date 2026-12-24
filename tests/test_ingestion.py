@@ -148,3 +148,39 @@ def test_ingest_auto_detect_nginx_access(db: Database, tmp_path: Path) -> None:
     summary = ingest_file(db, log_file, log_type="auto")
     assert summary.log_type == "nginx-access"
     assert summary.inserted == 1
+
+
+def test_interrupted_ingestion_preserves_parse_errors_without_duplication(
+    db: Database, tmp_path: Path
+) -> None:
+    log_file = tmp_path / "mixed.log"
+    lines = [
+        "Mar 14 08:15:01 web-01 sshd[10]: Failed password for u1 from 198.51.100.1 port 3001 ssh2",
+        "MALFORMED LINE 2",
+        "Mar 14 08:15:03 web-01 sshd[10]: Failed password for u2 from 198.51.100.1 port 3002 ssh2",
+        "Mar 14 08:15:04 web-01 sshd[10]: Failed password for u3 from 198.51.100.1 port 3003 ssh2",
+        "MALFORMED LINE 5",
+        "Mar 14 08:15:06 web-01 sshd[10]: Failed password for u4 from 198.51.100.1 port 3004 ssh2",
+    ]
+    log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    real_commit = db.commit_ingestion_batch
+    calls = {"count": 0}
+
+    def flaky_commit(**kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("Disk interrupted")
+        return real_commit(**kwargs)
+
+    db.commit_ingestion_batch = flaky_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="Disk interrupted"):
+        ingest_file(db, log_file, log_type="ssh", default_year=2026, batch_size=3)
+
+    db.commit_ingestion_batch = real_commit  # type: ignore[method-assign]
+    resumed = ingest_file(db, log_file, log_type="ssh", default_year=2026, batch_size=3)
+    assert resumed.resumed_from_line == 3
+    counts = db.fetch_table_counts()
+    assert counts["ssh_events"] == 4
+    assert counts["parse_errors"] == 2
+

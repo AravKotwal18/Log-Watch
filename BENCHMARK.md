@@ -1,26 +1,27 @@
 # LogWatch Performance Benchmark Results
 
-All numbers below were measured by running [`scripts/benchmark.py`](scripts/benchmark.py) on synthetic reproducible datasets (`seed=42`).
+All numbers below were measured by running [`scripts/benchmark.py`](scripts/benchmark.py) against the **production `logwatch.ingestion.ingest_file()` pipeline** on reproducible synthetic datasets (`seed=42`).
 
 ## Environment
 
 - **Python:** 3.15.3
 - **Platform:** Windows-11-10.0.26300-SP0
-- **Batch size:** 2,000 records per SQLite transaction
+- **Pipeline:** `logwatch.ingestion.ingest_file()` with `batch_size=2000`
 - **Memory measurement:** Python `tracemalloc` peak traced memory (covers Python allocations; does not include SQLite's internal C-heap page cache)
 
 ## Ingestion Results
 
-| Dataset Size | Parsed OK | Rejected (Parse Errors) | Parse Time | DB Insert Time | Total Time | Throughput | Peak Python Memory |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10,000 | 9,975 | 25 | 3.460 s | 0.411 s | 4.290 s | 2,331 rec/s | 2.39 MiB |
-| 50,000 | 49,879 | 121 | 15.122 s | 1.822 s | 18.073 s | 2,766 rec/s | 1.70 MiB |
-| 100,000 | 99,760 | 240 | 26.260 s | 3.463 s | 31.551 s | 3,169 rec/s | 1.58 MiB |
+| Dataset Size | Parsed OK | Rejected | File Hash Time | Parse Time | DB Insert Time | Total Time | Throughput | Peak Python Memory |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 9,975 | 25 | 0.090 s | 3.048 s | 0.276 s | 3.752 s | 2,665 rec/s | 2.40 MiB |
+| 50,000 | 49,879 | 121 | 0.134 s | 13.180 s | 1.805 s | 16.376 s | 3,053 rec/s | 1.71 MiB |
+| 100,000 | 99,760 | 240 | 0.148 s | 25.676 s | 2.419 s | 30.507 s | 3,278 rec/s | 1.59 MiB |
 
 ### Observations
 
-- Parsing accounts for the majority of total ingestion time (~80–83%), largely due to `datetime.strptime()` and regex matching inside the Python loop.
-- Batched SQLite transactions with WAL mode insert 100,000 records in **3.463 s**.
+- Streaming SHA-256 file hashing adds minimal overhead (**0.148 s** for 100,000 records, ~0.5% of total time).
+- Parsing dominates total runtime (~80–84%), driven primarily by `datetime.strptime()` and regex matching in Python.
+- Batched SQLite transactions with WAL mode insert 100,000 records in **2.419 s**.
 - Streaming line-by-line reads keep peak Python memory nearly flat (~1.6–2.4 MiB) across a 10× dataset increase.
 - `tracemalloc` adds overhead while active; uninstrumented CLI ingestion runs faster than benchmark timings.
 

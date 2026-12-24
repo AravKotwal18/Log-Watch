@@ -173,7 +173,7 @@ python -m pytest
 python scripts/benchmark.py
 ```
 
-Latest test run: `33 passed in 1.63s`. See [BENCHMARK.md](BENCHMARK.md) for measured 10K, 50K, and 100K ingestion timings and SQLite `EXPLAIN QUERY PLAN` results.
+Latest test run: `39 passed in 1.56s`. See [BENCHMARK.md](BENCHMARK.md) for measured 10K, 50K, and 100K production `ingest_file()` timings and SQLite `EXPLAIN QUERY PLAN` results.
 
 ## Known Limitations
 

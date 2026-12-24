@@ -183,3 +183,48 @@ def test_parse_nginx_error_all_severities_and_ipv4_port() -> None:
         assert rec.source_ip == "192.0.2.42"
         assert rec.raw_log == line
 
+
+def test_parse_malformed_timestamps_raise_log_parse_error() -> None:
+    bad_ssh_bsd = "Mar 32 08:15:23 web-01 sshd[10]: Failed password for root from 192.0.2.1 port 22 ssh2"
+    bad_ssh_iso = "2026-13-45T99:00:00Z web-01 sshd[10]: Failed password for root from 192.0.2.1 port 22 ssh2"
+    bad_access = '192.0.2.1 - - [99/Bob/2026:10:00:00 +0000] "GET / HTTP/1.1" 200 10 "-" "curl"'
+    bad_error = "2026/02/30 25:99:99 [error] 1#0: *1 boom"
+
+    for fn, line in (
+        (parse_ssh_line, bad_ssh_bsd),
+        (parse_ssh_line, bad_ssh_iso),
+        (parse_nginx_access_line, bad_access),
+        (parse_nginx_error_line, bad_error),
+    ):
+        with pytest.raises(LogParseError):
+            fn(line)
+
+
+def test_parse_timezone_normalization_to_utc() -> None:
+    ssh_offset = (
+        "2026-03-14T13:45:00+05:30 web-01 sshd[42]: Accepted publickey for alice "
+        "from 10.0.0.5 port 40000 ssh2: ED25519 SHA256:test"
+    )
+    assert parse_ssh_line(ssh_offset).timestamp == "2026-03-14T08:15:00"
+
+    access_pos = '192.0.2.1 - - [14/Mar/2026:15:30:00 +0530] "GET / HTTP/1.1" 200 10 "-" "curl"'
+    assert parse_nginx_access_line(access_pos).timestamp == "2026-03-14T10:00:00"
+
+    access_neg = '192.0.2.1 - - [14/Mar/2026:03:00:00 -0700] "GET / HTTP/1.1" 200 10 "-" "curl"'
+    assert parse_nginx_access_line(access_neg).timestamp == "2026-03-14T10:00:00"
+
+
+def test_parse_ip_edge_cases() -> None:
+    # Invalid IPv4 octet, invalid IPv6, and out-of-range octet.
+    for bad_ip in ("256.1.1.1", "192.0.2.999", "2001:db8:::1"):
+        with pytest.raises(LogParseError):
+            parse_ssh_line(
+                f"Mar 14 08:15:23 web-01 sshd[10]: Invalid user x from {bad_ip} port 22"
+            )
+    # Invalid client IP in Nginx error log falls back to None without crashing.
+    err = parse_nginx_error_line(
+        "2026/03/14 10:00:00 [error] 1#0: *1 bad client, client: not-an-ip, server: example.test"
+    )
+    assert err.source_ip is None
+
+

@@ -81,7 +81,7 @@ _SUSPICIOUS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "sql_injection",
         re.compile(
-            r"(?:\bunion\s+(?:all\s+)?select\b|\bor\s+1\s*=\s*1\b|\bdrop\s+table\b|"
+            r"(?:\bunion\s+(?:all\s+)?select\b|\bor\s+['\"]?1['\"]?\s*=\s*['\"]?1['\"]?\b|\bdrop\s+table\b|"
             r"(?:'\s*--|\"\s*--|;\s*--|\s--\s|\s--$)|/\*.*?\*/|\bwaitfor\s+delay\b|\bsleep\s*\(\s*\d+\s*\))",
             re.IGNORECASE,
         ),
@@ -122,7 +122,7 @@ def _collapse_paired_ssh_failures(
     into a preceding ``invalid_user`` event when they share the same username,
     hostname, and PID (when both PIDs are present) within 5 seconds.
     """
-    events.sort(key=lambda item: item[0])
+    events.sort(key=lambda item: (item[0], 0 if item[3] == "invalid_user" else 1))
     # Track pending unmatched invalid_user timestamps by (hostname, username, pid_or_none).
     pending_invalid: dict[tuple[str, str], deque[tuple[datetime, str | None]]] = defaultdict(deque)
     collapsed: list[tuple[datetime, str, str]] = []
@@ -272,8 +272,13 @@ def classify_request_path(method: str, request_path: str) -> list[str]:
         categories.append("malformed_request")
 
     decoded = unquote(request_path)
+    double_decoded = unquote(decoded)
     for label, pattern in _SUSPICIOUS_PATTERNS:
-        if pattern.search(request_path) or pattern.search(decoded):
+        if (
+            pattern.search(request_path)
+            or pattern.search(decoded)
+            or pattern.search(double_decoded)
+        ):
             categories.append(label)
 
     return categories
