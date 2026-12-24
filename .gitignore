@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Runtime artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+reports/*.md
+reports/*.csv
+!reports/.gitkeep
+
+# Local environment overrides
+.env
